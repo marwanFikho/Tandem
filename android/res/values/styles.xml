@@ -1,0 +1,4 @@
+<resources>
+  <color name="ink">#123D45</color>
+  <style name="App" parent="@android:style/Theme.DeviceDefault.DayNight"><item name="android:windowActionBar">false</item><item name="android:windowNoTitle">true</item></style>
+</resources>

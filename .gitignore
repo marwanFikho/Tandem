@@ -1,0 +1,16 @@
+# Private signing keys. Never publish these: whoever has them can sign an update your phone will accept.
+*.keystore
+*.jks
+*.keychain-db
+*.keychain
+*.p12
+*.pem
+
+build/
+.DS_Store
+.fl*
+*.apk
+*.idsig
+*.log
+pairing-code
+contacts.json

@@ -1,0 +1,9 @@
+package dev.tandem.phone;
+
+import android.content.*;
+
+public class BootReceiver extends BroadcastReceiver {
+    @Override public void onReceive(Context c, Intent i) {
+        if (TandemService.prefs(c).contains("code")) TandemService.start(c, null);
+    }
+}
