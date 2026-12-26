@@ -143,6 +143,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
         if ProcessInfo.processInfo.environment["TANDEM_HOME"] == nil { c.requestAuthorization(options: [.alert, .sound]) { ok, e in if !ok { log("notifications not allowed: \(String(describing: e))") } } }
 
+        if ProcessInfo.processInfo.environment["TANDEM_HOME"] == nil { runBridge("fresh") { } }
         server.standbyOK = settings.bool(forKey: "phoneStandby")
         server.onConnect = { [weak self] kind, switched in
             log("linked over \(kind)\(switched ? " (switched)" : "")")
@@ -539,7 +540,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         if first, !up, !starting, settings.bool(forKey: "helperUsed") { runBridge(nil) { } }
     }
     private let adb = DispatchQueue(label: "tandem.adb", qos: .userInitiated)
-    /// Runs bridge.sh: through wireless debugging if given an address, else through the cable. "ready" only gets adb going.
+    /// Runs bridge.sh: through wireless debugging if given an address, else through the cable. "ready" only gets adb going, "fresh" restarts it.
     private func runBridge(_ at: String?, _ done: @escaping () -> Void) {
         guard let script = Bundle.main.url(forResource: "bridge", withExtension: "sh") else { return done() }
         adb.async { // one at a time, so adb is running before it is needed
@@ -549,7 +550,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
             let ok = (try? p.run()) != nil
             if ok { DispatchQueue.global().asyncAfter(deadline: .now() + 15) { if p.isRunning { p.terminate() } }; p.waitUntilExit() }
-            if at != "ready" { log("call audio helper start by \(at == nil ? "cable" : "Wi-Fi"): \(ok && p.terminationStatus == 0 ? "ok" : "failed")") }
+            let why = !ok ? "failed, couldn't run" : [0: "ok", 2: "failed, no connection", 3: "failed, macOS keeps adb off the local network"][p.terminationStatus] ?? "failed"
+            if at != "ready", at != "fresh" { log("call audio helper start by \(at == nil ? "cable" : "Wi-Fi"): \(why)") }
             DispatchQueue.main.async(execute: done)
         }
     }
