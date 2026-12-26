@@ -401,35 +401,69 @@ func localAddress() -> String? {
 // MARK: call banner
 
 /// A slim banner at the top right, like the Mac's own for calls: one row, with the rest behind the arrow.
-final class CallPanel {
+/// The window never changes size. The banner grows and shrinks inside it, and draws its own shadow: resizing a window with
+/// a system shadow many times a second stutters and leaves marks. Clicks go through the clear part.
+final class CallPanel: NSObject {
     static let shared = CallPanel()
     static let width: CGFloat = 360
+    private static let edge: CGFloat = 32, radius: CGFloat = 22, tallest: CGFloat = 480 // room for the shadow; roundness; window height
     private var panel: NSPanel?
-    private var turn = 0, sliding = false, height: CGFloat = 64
+    private var turn = 0
+    private let back = NSVisualEffectView(), shade = CALayer(), cut = CAShapeLayer()
+    private var height: CGFloat = 64, shown: CGFloat = 64, speed: CGFloat = 0 // where the lower edge is going, is, and how fast
+    private var clock: CADisplayLink?, tick: CFTimeInterval = 0
 
     /// SwiftUI buttons ignore the first click in a window that isn't active unless told otherwise.
     private final class Host<V: View>: NSHostingView<V> { override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true } }
+    private final class TopDown: NSView { override var isFlipped: Bool { true } }
 
     private func make() -> NSPanel {
-        let p = NSPanel(contentRect: .init(x: 0, y: 0, width: Self.width, height: height), styleMask: [.nonactivatingPanel, .borderless],
-                        backing: .buffered, defer: false)
-        p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true
+        let size = NSSize(width: Self.width + 2 * Self.edge, height: Self.tallest + 2 * Self.edge)
+        let p = NSPanel(contentRect: .init(origin: .zero, size: size), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false
         p.title = "Call"
         p.level = .statusBar; p.isMovableByWindowBackground = true; p.hidesOnDeactivate = false; p.animationBehavior = .none
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        let back = NSVisualEffectView()
+        let root = TopDown(frame: .init(origin: .zero, size: size))
+        root.wantsLayer = true
+        let under = TopDown(frame: root.bounds)
+        under.wantsLayer = true
+        shade.shadowColor = .black; shade.shadowOpacity = 0.32; shade.shadowRadius = 11; shade.shadowOffset = .init(width: 0, height: 5)
+        cut.fillRule = .evenOdd // the shadow must not darken the see-through banner from below
+        shade.mask = cut
+        under.layer?.addSublayer(shade)
+        root.addSubview(under)
         back.material = .popover; back.blendingMode = .behindWindow; back.state = .active
-        let r: CGFloat = 22
+        let r = Self.radius
         let mask = NSImage(size: .init(width: 2 * r + 1, height: 2 * r + 1), flipped: false) { NSColor.black.set(); NSBezierPath(roundedRect: $0, xRadius: r, yRadius: r).fill(); return true }
         mask.capInsets = .init(top: r, left: r, bottom: r, right: r); mask.resizingMode = .stretch
         back.maskImage = mask
-        // Sized by hand: letting SwiftUI drive this panel's size makes AppKit loop and throw.
+        let clip = TopDown(frame: back.bounds)
+        clip.autoresizingMask = [.width, .height]; clip.wantsLayer = true
+        clip.layer?.cornerRadius = r; clip.layer?.masksToBounds = true
+        clip.layer?.borderWidth = 0.5; clip.layer?.borderColor = NSColor.gray.withAlphaComponent(0.45).cgColor
+        // Sized by hand: letting SwiftUI drive this panel's size makes AppKit loop and throw. Always full height, so nothing
+        // inside is laid out again while the lower edge moves over it.
         let host = Host(rootView: CallView { [weak self] h in DispatchQueue.main.async { self?.fit(h) } }.environmentObject(Model.shared))
         host.sizingOptions = []
-        host.frame = back.bounds; host.autoresizingMask = [.width, .height]
-        back.addSubview(host)
-        p.contentView = back
+        host.frame = .init(x: 0, y: 0, width: Self.width, height: Self.tallest)
+        clip.addSubview(host)
+        back.addSubview(clip)
+        root.addSubview(back)
+        p.contentView = root
+        draw()
         return p
+    }
+    private func draw() {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        let r = NSRect(x: Self.edge, y: Self.edge, width: Self.width, height: max(shown, 2 * Self.radius))
+        back.frame = r
+        let all = NSRect(x: 0, y: 0, width: Self.width + 2 * Self.edge, height: Self.tallest + 2 * Self.edge)
+        let shape = CGPath(roundedRect: r, cornerWidth: Self.radius, cornerHeight: Self.radius, transform: nil)
+        let around = CGMutablePath(); around.addRect(all); around.addPath(shape)
+        shade.frame = all; cut.frame = all
+        shade.shadowPath = shape; cut.path = around
+        CATransaction.commit()
     }
 
     func show(_ on: Bool, after wait: Double = 0) {
@@ -440,50 +474,70 @@ final class CallPanel {
             let p = panel ?? make()
             panel = p
             guard let s = NSScreen.main?.visibleFrame else { return p.orderFrontRegardless() }
-            let rest = NSPoint(x: s.maxX - Self.width - 12, y: s.maxY - 12)
+            let rest = NSPoint(x: s.maxX - Self.width - 12 - Self.edge, y: s.maxY - 12 + Self.edge - p.frame.height)
             if !p.isVisible {
                 p.alphaValue = 0
-                p.setFrame(.init(x: rest.x + (still ? 0 : Self.width / 2), y: rest.y - height, width: Self.width, height: height), display: true)
+                p.setFrameOrigin(.init(x: rest.x + (still ? 0 : Self.width / 2), y: rest.y))
             }
             p.orderFrontRegardless()
             if p.alphaValue == 1, !sliding { return } // already there: the question turning into its call
             // The content reports its height first, so the banner arrives at its final size.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 guard self.turn == mine else { return }
-                self.slide(p, to: .init(x: rest.x, y: rest.y - self.height, width: Self.width, height: self.height), alpha: 1, mine) { }
+                self.slide(p, to: rest, alpha: 1, mine) { }
             }
         } else if let p = panel, p.isVisible {
             DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
                 guard self.turn == mine else { return }
-                self.slide(p, to: p.frame.offsetBy(dx: still ? 0 : Self.width / 2, dy: 0), alpha: 0, mine) { p.orderOut(nil) }
+                self.slide(p, to: .init(x: p.frame.minX + (still ? 0 : Self.width / 2), y: p.frame.minY), alpha: 0, mine) { p.orderOut(nil) }
             }
         }
     }
-    private func slide(_ p: NSPanel, to f: NSRect, alpha: CGFloat, _ mine: Int, _ done: @escaping () -> Void) {
-        // Only the position is animated: a height that changes on the way leaves marks in the shadow.
-        if abs(p.frame.height - f.height) > 1 {
-            p.setFrame(.init(x: p.frame.minX, y: p.frame.maxY - f.height, width: f.width, height: f.height), display: true)
-        }
+    private var sliding = false
+    private func slide(_ p: NSPanel, to o: NSPoint, alpha: CGFloat, _ mine: Int, _ done: @escaping () -> Void) {
         sliding = true
         NSAnimationContext.runAnimationGroup({ c in
             c.duration = 0.28; c.timingFunction = CAMediaTimingFunction(name: alpha > 0 ? .easeOut : .easeIn)
-            p.animator().setFrame(f, display: true); p.animator().alphaValue = alpha
+            p.animator().setFrame(.init(origin: o, size: p.frame.size), display: true); p.animator().alphaValue = alpha
         }, completionHandler: {
             guard self.turn == mine else { return }
-            self.sliding = false; done(); self.fit(self.height)
-            DispatchQueue.main.async { p.invalidateShadow() }
+            self.sliding = false; done()
         })
     }
+
+    /// The content has a new height: move the lower edge there on a spring. A change on the way only redirects it.
     private func fit(_ h: CGFloat) {
-        guard h > 0 else { return }
-        height = h
-        guard let p = panel, !sliding, abs(p.frame.height - h) > 1 else { return }
-        p.setFrame(NSRect(x: p.frame.minX, y: p.frame.maxY - h, width: Self.width, height: h), display: true)
-        DispatchQueue.main.async { p.invalidateShadow() } // once the new shape has been drawn
+        guard h > 0, h != height || shown != h else { return }
+        height = min(h, Self.tallest)
+        guard let p = panel, p.isVisible, p.alphaValue > 0, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return settle() }
+        guard clock == nil else { return }
+        tick = 0
+        clock = back.displayLink(target: self, selector: #selector(step))
+        clock?.add(to: .main, forMode: .common)
+    }
+    private func settle() {
+        clock?.invalidate(); clock = nil
+        shown = height; speed = 0
+        draw()
+    }
+    @objc private func step(_ l: CADisplayLink) {
+        let dt = tick == 0 ? l.duration : min(l.targetTimestamp - tick, 1.0 / 30)
+        tick = l.targetTimestamp
+        // CallView.spring is the same spring, for what fades and moves inside.
+        let w = 2 * Double.pi / CallView.response, n = 8
+        for _ in 0..<n {
+            speed += CGFloat((w * w * Double(height - shown) - 2 * CallView.damping * w * Double(speed)) * dt / Double(n))
+            shown += speed * CGFloat(dt) / CGFloat(n)
+        }
+        if abs(height - shown) < 0.2, abs(speed) < 4 { settle() } else { draw() }
     }
 }
 
 struct CallView: View {
+    static let response = 0.36, damping = 0.8
+    static let spring = Animation.spring(response: response, dampingFraction: damping)
+    private static let unfold = AnyTransition.asymmetric(insertion: .opacity.combined(with: .offset(y: -14)).combined(with: .scale(scale: 0.94, anchor: .top)),
+                                                         removal: .opacity.animation(.easeOut(duration: 0.13)))
     let onHeight: (CGFloat) -> Void
     @EnvironmentObject var m: Model
     @Local private var keypad = false
@@ -526,24 +580,24 @@ struct CallView: View {
             } else {
                 RoundButton(c.muted ? "Unmute" : "Mute", c.muted ? "mic.slash.fill" : "mic.fill", c.muted ? .white : nil) { m.toggleMute() }.disabled(!c.canControl)
                 RoundButton("End", "phone.down.fill", .hangUp) { m.hangUp() }
-                Button { more.toggle(); if !more { keypad = false } } label: {
+                Button { withAnimation(Self.spring) { more.toggle(); if !more { keypad = false } } } label: {
                     Image(systemName: "chevron.down").font(.system(size: 12, weight: .semibold)).rotationEffect(.degrees(more ? 180 : 0))
                         .frame(width: 22, height: 36).contentShape(Rectangle())
                 }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel(more ? "Fewer controls" : "More controls").help(more ? "Fewer controls" : "More controls")
             }
         }
-        if let n = c.note { small(n) }
+        if let n = c.note { small(n).transition(Self.unfold) }
         if more, c.phase != .ringing {
             HStack(alignment: .top, spacing: 0) {
-                control("Keypad", "circle.grid.3x3.fill", on: keypad) { keypad.toggle() }.disabled(!c.control)
+                control("Keypad", "circle.grid.3x3.fill", on: keypad) { withAnimation(Self.spring) { keypad.toggle() } }.disabled(!c.control)
                 control("Speaker", "speaker.wave.3.fill", on: c.speaker && !c.toMac) { m.toggleSpeaker() }.disabled(!c.control || c.toMac)
                 if c.toMac { control("To phone", "iphone", on: false) { m.moveAudio(toMac: false) } }
                 else { control("This Mac", "laptopcomputer", on: false) { m.moveAudio(toMac: true) }.disabled(!c.control || m.starting || m.overBluetooth) }
                 if c.phase == .active {
                     control("Hide", "eye.slash", on: false) { CallPanel.shared.show(false) }.help("The call continues. To see it again, choose Show call in Tandem's menu.")
                 }
-            }
-            if m.overBluetooth, !c.toMac { small("Connected over Bluetooth: talk on your phone. Talking on this Mac needs Wi-Fi.") }
+            }.transition(Self.unfold)
+            if m.overBluetooth, !c.toMac { small("Connected over Bluetooth: talk on your phone. Talking on this Mac needs Wi-Fi.").transition(Self.unfold) }
             if keypad, c.control {
                 LazyVGrid(columns: Array(repeating: GridItem(.fixed(60)), count: 3), spacing: 6) {
                     ForEach(["1","2","3","4","5","6","7","8","9","*","0","#"], id: \.self) { k in
@@ -552,7 +606,7 @@ struct CallView: View {
                                 .contentShape(Rectangle())
                         }.buttonStyle(.plain)
                     }
-                }
+                }.transition(Self.unfold)
             }
         }
     }
@@ -568,7 +622,6 @@ struct CallView: View {
         }
     }
     private func small(_ s: String) -> some View {
-        // Room for two lines: around 90 points high, macOS draws a seam in the banner's shadow.
         Text(s).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, minHeight: 30, alignment: .topLeading)
     }
