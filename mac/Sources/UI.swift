@@ -1,4 +1,3 @@
-import AVFoundation
 import ServiceManagement
 import SwiftUI
 
@@ -792,10 +791,6 @@ struct MenuItems: View {
         if m.connected { Text("Connected over \(m.links)") }
         Divider()
         if m.call != nil { Button("Show call") { CallPanel.shared.show(true) } } // after Hide
-        // Voice Isolation takes most of the energy of a call. Only the user can change it, and only while the mic is on.
-        if m.call?.audioHere == true, AVCaptureDevice.preferredMicrophoneMode == .voiceIsolation {
-            Button("Use less energy: set mic to Standard…") { AVCaptureDevice.showSystemUserInterface(.microphoneModes) }
-        }
         Button("Open Tandem") { m.showWindow() }
         Button("Mirror phone") { m.mirror.open() }.disabled(!m.connected)
         Button("Send files…") { m.chooseFiles() }.disabled(!m.connected)

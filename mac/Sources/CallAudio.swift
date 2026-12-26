@@ -23,17 +23,19 @@ private final class Ring {
     func clear() { drop(to: 0) }
 }
 
-/// Phone calls arrive quiet with a few loud peaks, so plain amplification would crackle. This raises everything by `most` and
-/// eases off only while a peak would go over the top. Near silence is left alone, so the line's hiss isn't raised too.
+/// Phone calls arrive quiet with a few loud peaks, so plain amplification would crackle. This raises everything by up to
+/// `most`, eases off for louder moments, and rounds the peaks that are left. `push` trades clean peaks for loudness: at 2 it is
+/// barely louder than at 1.5 but sounds rough. Near silence is left alone, so the line's hiss isn't raised too.
 struct Louder {
-    static let most: Float = 4, top: Float = 0.95 // 4 times is 12 dB
-    private static let fall: Float = exp(-1 / (0.12 * Float(CallAudio.rate)))
-    private var level: Float = 0 // jumps up with a peak, sinks over about a tenth of a second
+    static let most: Float = 8, top: Float = 0.95, push: Float = 1.5, bend: Float = 0.6 // 8 times is 18 dB
+    private static let fall: Float = exp(-1 / (0.04 * Float(CallAudio.rate)))
+    private var level: Float = 0 // jumps up with a peak, sinks over a few hundredths of a second
     mutating func raise(_ p: UnsafeMutablePointer<Float>, _ n: Int) {
         for i in 0..<n {
             level = max(abs(p[i]), level * Self.fall)
             let speech = min(max((level - 0.003) / 0.007, 0), 1)
-            p[i] *= min(1 + (Self.most - 1) * speech, Self.top / max(level, 0.001))
+            let y = p[i] * min(1 + (Self.most - 1) * speech, Self.top * Self.push / max(level, 0.001)), a = abs(y), room = Self.top - Self.bend
+            p[i] = a <= Self.bend ? y : (y < 0 ? -1 : 1) * (Self.bend + room * tanh((a - Self.bend) / room))
         }
     }
 }
