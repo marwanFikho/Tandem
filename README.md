@@ -32,7 +32,7 @@ When the phone asks, tick *Always allow from this computer*. The first time it a
 
 ## Use
 
-Tandem lives in the menu bar, with no Dock icon. Closing its window leaves it running. *Open at login* in its menu starts it with the Mac.
+Tandem lives in the menu bar, with no Dock icon. Its icon is a phone with waves on Wi-Fi (with or without Bluetooth in reserve), a phone with the Bluetooth mark on Bluetooth only, and a crossed-out phone when not connected. Closing its window leaves it running. *Open at login* in its menu starts it with the Mac.
 
 - **Call from anywhere:** select a number in any app, right-click > Services > *Call via Tandem*. It dials straight away.
 - **Mirror the phone:** *Mirror phone* in the window or menu bar, then tap the notification on the phone. Android asks every time. It starts view only; choose *Control* in the window to use the Mac's mouse and keyboard. That turns on accessibility access until you switch back or stop, because banking apps won't open beside it. Right-click or Esc is Back.

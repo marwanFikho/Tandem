@@ -89,6 +89,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     @Published var callsOnMac = !settings.bool(forKey: "callsOnPhone") { didSet { settings.set(!callsOnMac, forKey: "callsOnPhone") } }
     /// Over Bluetooth this Mac only controls calls: the call sound helper can't be started without Wi-Fi.
     var overBluetooth: Bool { via == "Bluetooth" }
+    var links: String { via.prefix(1).uppercased() + via.dropFirst() + (bluetoothUp && !overBluetooth ? " + Bluetooth" : "") }
     private var canTalkHere: Bool { !overBluetooth && (macAudio || wireless) }
     private var wantMac = false
     private var touchAccess: Bool?

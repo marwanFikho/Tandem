@@ -23,6 +23,21 @@ private final class Ring {
     func clear() { drop(to: 0) }
 }
 
+/// Phone calls arrive quiet with a few loud peaks, so plain amplification would crackle. This raises everything by `most` and
+/// eases off only while a peak would go over the top. Near silence is left alone, so the line's hiss isn't raised too.
+struct Louder {
+    static let most: Float = 4, top: Float = 0.95 // 4 times is 12 dB
+    private static let fall: Float = exp(-1 / (0.12 * Float(CallAudio.rate)))
+    private var level: Float = 0 // jumps up with a peak, sinks over about a tenth of a second
+    mutating func raise(_ p: UnsafeMutablePointer<Float>, _ n: Int) {
+        for i in 0..<n {
+            level = max(abs(p[i]), level * Self.fall)
+            let speech = min(max((level - 0.003) / 0.007, 0), 1)
+            p[i] *= min(1 + (Self.most - 1) * speech, Self.top / max(level, 0.001))
+        }
+    }
+}
+
 /// The Mac's mic and speakers for a call: 16 kHz mu-law blocks of 20 ms each way, with echo cancellation.
 final class CallAudio {
     static let rate = 16000.0, block = 320
@@ -39,6 +54,7 @@ final class CallAudio {
     // Playback starts once `cushion` samples wait, and the cushion grows when the network proves uneven.
     private var cushion = 960, primed = false
     private(set) var peak: Float = 0
+    private var louder = Louder(), before: Float = 0, after: Float = 0, voiced = 0 // the last three: how much louder, for the log
     private var gaps = 0, received = 0, sent = 0, opens = 0, second: Float = 0, micPeak: Float = 0
     static let probing = ProcessInfo.processInfo.environment["TANDEM_PROBE_MIC"] != nil // test runs only: the real mic with no call
     private let quietTest = ProcessInfo.processInfo.environment["TANDEM_HOME"] != nil && !CallAudio.probing // plays nothing, never opens the mic
@@ -65,6 +81,7 @@ final class CallAudio {
                 if ok {
                     self.heard.clear(); self.mic.clear()
                     self.cushion = 960; self.primed = false; self.gaps = 0; self.received = 0; self.peak = 0; self.sent = 0; self.micPeak = 0
+                    self.louder = Louder(); self.before = 0; self.after = 0; self.voiced = 0
                     self.live = true
                     if self.resume() { log("call audio was ready") }
                     else { self.opens = 0; do { try self.open() } catch { self.close(); self.live = false; why = "This Mac's audio couldn't start: \(error.localizedDescription)" } }
@@ -79,10 +96,12 @@ final class CallAudio {
             self.session += 1
             self.live = false
             guard self.engine != nil else { return }
-            log("call audio off: \(self.received) blocks in, \(self.gaps) gaps, cushion \(self.cushion / 16) ms, peak \(self.peak); \(self.sent) blocks out, mic peak \(self.micPeak), opened \(self.opens) times")
+            log("call audio off: \(self.received) blocks in, \(self.gaps) gaps, cushion \(self.cushion / 16) ms, peak \(self.peak), voice level \(self.level(self.before)) raised to \(self.level(self.after)) dB; \(self.sent) blocks out, mic peak \(self.micPeak), opened \(self.opens) times, mic mode \(AVCaptureDevice.activeMicrophoneMode.rawValue)")
             self.close()
         }
     }
+
+    private func level(_ sum: Float) -> Int { voiced > 0 ? Int(10 * log10(max(sum / Float(voiced), 1e-9))) : -90 }
 
     /// Test runs only: stops the engine and announces a change, as macOS does.
     func upset() { work.async { if let e = self.engine { e.stop(); NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: e) } } }
@@ -183,7 +202,11 @@ final class CallAudio {
             k = heard.pull(p, n)
             if k < n { primed = false; gaps += 1; cushion = min(cushion + 320, 3200) }
         }
+        func power() -> Float { var s: Float = 0; for i in 0..<k { s += p[i] * p[i] }; return s }
         for i in 0..<k { peak = max(peak, abs(p[i])) }
+        let was = power()
+        louder.raise(p, k)
+        if was > 0.0001 * Float(k) { before += was; after += power(); voiced += k } // someone is talking
         for i in k..<n { p[i] = 0 }
     }
 

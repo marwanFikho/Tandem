@@ -1,3 +1,4 @@
+import AVFoundation
 import ServiceManagement
 import SwiftUI
 
@@ -46,7 +47,7 @@ struct PhoneHeader: View {
                 Text(m.phoneName.isEmpty ? "No phone yet" : m.phoneName).font(.title3.weight(.semibold)).lineLimit(1)
                 HStack(spacing: 6) {
                     Circle().fill(m.connected ? .green : .secondary).frame(width: 8, height: 8)
-                    Text(m.connected ? m.via.prefix(1).uppercased() + m.via.dropFirst() + (m.bluetoothUp && m.via != "Bluetooth" ? " + Bluetooth" : "") : "Not connected")
+                    Text(m.connected ? m.links : "Not connected")
                     if let b = m.battery { Text("· \(b)%\(m.charging ? " charging" : "")") }
                 }.font(.callout).foregroundStyle(.secondary)
                 Button("Mirror phone") { m.mirror.open() }.disabled(!m.connected).padding(.top, 4)
@@ -740,11 +741,42 @@ struct TandemApp: App {
 }
 
 struct MenuIcon: View {
+    private enum Look { case off, bluetooth, wifi }
     @EnvironmentObject var m: Model
+    @Local private var look = Look.off
+    /// A phone beside the Bluetooth mark, which Apple's symbols don't include.
+    static let bluetooth: NSImage = {
+        let phone = NSImage(systemSymbolName: "iphone", accessibilityDescription: nil)!.withSymbolConfiguration(.init(pointSize: 15, weight: .regular))!
+        let w = phone.size.width, h = max(phone.size.height, 16)
+        let i = NSImage(size: .init(width: w + 9, height: h), flipped: false) { _ in
+            phone.draw(in: .init(x: 0, y: (h - phone.size.height) / 2, width: w, height: phone.size.height))
+            let l = w + 1.5, c = l + 3, r = l + 6, y = h / 2 // left, middle and right of the mark
+            let b = NSBezierPath()
+            b.move(to: .init(x: l, y: y + 2.7)); b.line(to: .init(x: r, y: y - 2.7)); b.line(to: .init(x: c, y: y - 5.6))
+            b.line(to: .init(x: c, y: y + 5.6)); b.line(to: .init(x: r, y: y + 2.7)); b.line(to: .init(x: l, y: y - 2.7))
+            b.lineWidth = 1.3; b.lineCapStyle = .round; b.lineJoinStyle = .round
+            NSColor.black.set(); b.stroke()
+            return true
+        }
+        i.isTemplate = true // macOS colours it to suit the menu bar
+        return i
+    }()
     @Environment(\.openWindow) private var openWindow
     var body: some View {
-        Image(systemName: m.connected ? "iphone.radiowaves.left.and.right" : "iphone.slash")
-            .accessibilityLabel(m.connected ? "Tandem, phone connected" : "Tandem, phone not connected")
+        let now: Look = !m.connected ? .off : m.overBluetooth ? .bluetooth : .wifi
+        Group {
+            switch look {
+            case .wifi: Image(systemName: "iphone.radiowaves.left.and.right")
+            case .bluetooth: Image(nsImage: Self.bluetooth)
+            case .off: Image(systemName: "iphone.slash")
+            }
+        }
+            .accessibilityLabel(look == .off ? "Tandem, phone not connected" : "Tandem, phone connected over \(look == .wifi ? "Wi-Fi" : "Bluetooth only")")
+            .task(id: now) {
+                // Links often drop and return within a second; don't flicker. Getting better shows at once.
+                if now != .wifi, look != .off { try? await Task.sleep(for: .seconds(2)) }
+                if !Task.isCancelled { look = now }
+            }
             .onAppear {
                 m.showWindow = { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
                 if m.phoneName.isEmpty { m.showWindow() } // first run: show the pairing code
@@ -757,8 +789,13 @@ struct MenuItems: View {
     @Local private var atLogin = SMAppService.mainApp.status == .enabled
     var body: some View {
         Text(m.connected ? "\(m.phoneName)\(m.battery.map { " · \($0)%" } ?? "")" : "Phone not connected")
+        if m.connected { Text("Connected over \(m.links)") }
         Divider()
         if m.call != nil { Button("Show call") { CallPanel.shared.show(true) } } // after Hide
+        // Voice Isolation takes most of the energy of a call. Only the user can change it, and only while the mic is on.
+        if m.call?.audioHere == true, AVCaptureDevice.preferredMicrophoneMode == .voiceIsolation {
+            Button("Use less energy: set mic to Standard…") { AVCaptureDevice.showSystemUserInterface(.microphoneModes) }
+        }
         Button("Open Tandem") { m.showWindow() }
         Button("Mirror phone") { m.mirror.open() }.disabled(!m.connected)
         Button("Send files…") { m.chooseFiles() }.disabled(!m.connected)
