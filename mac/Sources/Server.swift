@@ -212,10 +212,9 @@ final class Server {
         p.start()
     }
 
-    func json(_ o: [String: Any]) {
-        guard let d = try? JSONSerialization.data(withJSONObject: o) else { return }
-        queue.async { self.active?.send(0, d) }
-    }
+    func json(_ o: [String: Any]) { queue.async { self.now(o) } }
+    /// On `queue`: before anything that is waiting there.
+    func now(_ o: [String: Any]) { if let d = try? JSONSerialization.data(withJSONObject: o) { active?.send(0, d) } }
 
     func rotate(code: String) {
         queue.async { self.code = code; self.spare?.close(); self.active?.close() }

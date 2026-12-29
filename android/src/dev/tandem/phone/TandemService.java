@@ -125,8 +125,9 @@ public class TandemService extends Service {
         stopped = true; self = null;
         cm.unregisterNetworkCallback(net);
         unregisterReceiver(calls);
-        Link l = link;
+        Link l = link, b = spare;
         if (l != null) l.close();
+        if (b != null) b.close();
         poke();
         Mirror mi = mirror;
         if (mi != null) mi.stop("Tandem was closed on the phone.");
@@ -441,7 +442,7 @@ public class TandemService extends Service {
     private JSONObject info(String t) {
         BatteryManager b = getSystemService(BatteryManager.class);
         String name = Settings.Global.getString(getContentResolver(), Settings.Global.DEVICE_NAME);
-        return obj("t", t, "v", 6, "app", version(), "bridge", bridge != null && bridge.up(), "wireless", debug != null && debug.able(), "touch", ControlAccess.on(this), "clip", clip != null && clip.able(), "btChannel", btChannel, "name", name == null ? Build.MODEL : name, "battery", b.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY), "charging", b.isCharging());
+        return obj("t", t, "v", 7, "app", version(), "bridge", bridge != null && bridge.up(), "wireless", debug != null && debug.able(), "touch", ControlAccess.on(this), "clip", clip != null && clip.able(), "btChannel", btChannel, "name", name == null ? Build.MODEL : name, "battery", b.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY), "charging", b.isCharging());
     }
 
     private void ring() {
@@ -562,7 +563,8 @@ public class TandemService extends Service {
             CallControl c = CallControl.self;
             if (c != null) c.holdMic();
             main.postDelayed(() -> {
-                if (mine != handover || macLive) return;
+                if (mine != handover || macLive && inCall()) return;
+                if (macLive) { callAudio(false); return; } // the call ended just as the Mac asked for it
                 Log.w(TAG, "call helper didn't answer");
                 callAudio(false);
                 send(obj("t", "callAudio", "on", false, "why", "the helper didn't answer"));
@@ -630,7 +632,7 @@ public class TandemService extends Service {
         TelecomManager t = getSystemService(TelecomManager.class);
         CallControl live = CallControl.self;
         if (what.equals("mute") && macAudio) return; // the Mac mutes its own mic; this phone's is already off
-        if (what.equals("answer") || what.equals("dial")) CallControl.wantSpeaker = o.optBoolean("speaker");
+        if (what.equals("answer") || what.equals("dial")) CallControl.wantSpeaker(o.optBoolean("speaker"));
         if (live != null && !what.equals("dial") && live.command(what, o.optBoolean("on"), o.optString("digit"))) return;
         try {
             switch (what) {
@@ -684,15 +686,14 @@ public class TandemService extends Service {
 
     private void share(Intent i) {
         for (int w = 0; w < 30 && link == null; w++) SystemClock.sleep(500);
-        Link l = link;
-        if (l == null) { toast("Your Mac isn't connected"); return; }
+        if (link == null) { toast("Your Mac isn't connected"); return; }
         ClipData cd = i.getClipData();
         boolean files = false;
         for (int k = 0; cd != null && k < cd.getItemCount(); k++) {
             Uri u = cd.getItemAt(k).getUri();
             if (u == null) continue;
             files = true;
-            if (!sendFile(l, u, -1)) { toast("Couldn't send the file"); return; }
+            if (!sendFile(u, -1)) { toast("Couldn't send the file"); return; }
         }
         String text = i.getStringExtra(Intent.EXTRA_TEXT);
         if (!files && text != null) send(obj("t", "clip", "text", text));
@@ -702,14 +703,26 @@ public class TandemService extends Service {
     /** A picture that was copied; the Mac puts it on its clipboard rather than in Downloads. */
     void sendClipImage(Uri u, long age) {
         sharing.execute(() -> {
-            Link l = link;
-            if (l == null) return;
+            if (link == null) return;
             sharingNow = true;
-            try { if (!sendFile(l, u, age)) send(obj("t", "clipProblem", "why", "couldn't read the picture")); } finally { sharingNow = false; }
+            try { if (!sendFile(u, age)) send(obj("t", "clipProblem", "why", "couldn't read the picture")); } finally { sharingNow = false; }
         });
     }
 
-    /** `age` is how long ago the user copied this, or -1 for a file they shared. */
+    /**
+     * `age` is how long ago the user copied this, or -1 for a file they shared. The Mac forgets half a file when the link
+     * changes, and ignores the rest of it on the old one, so then it's sent again from the start.
+     */
+    private boolean sendFile(Uri u, long age) {
+        for (int tries = 0; tries < 3; tries++) {
+            Link l = link;
+            if (l != null && sendFile(l, u, age) && link == l) return true;
+            for (int w = 0; w < 10 && (link == null || link == l); w++) SystemClock.sleep(200); // a broken link is replaced within moments, if at all
+            if (link == null || link == l) return false;
+            Log.i(TAG, "link changed while sending a file; starting it again");
+        }
+        return false;
+    }
     private boolean sendFile(Link l, Uri u, long age) {
         String name = "file"; long size = 0;
         try (Cursor c = getContentResolver().query(u, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
@@ -723,7 +736,7 @@ public class TandemService extends Service {
             byte[] b = new byte[4 + (l.bluetooth ? 8 << 10 : 64 << 10)]; // small pieces keep calls and messages moving on the slower link
             ByteBuffer.wrap(b).putInt(id);
             try {
-                for (int n; (n = is.read(b, 4, b.length - 4)) > 0; ) { sha.update(b, 4, n); l.send(1, b, 0, n + 4); }
+                for (int n; link == l && (n = is.read(b, 4, b.length - 4)) > 0; ) { sha.update(b, 4, n); l.send(1, b, 0, n + 4); }
             } catch (IOException e) { l.json(obj("t", "fileCancel", "id", id).toString()); return false; }
             l.json(obj("t", "fileEnd", "id", id, "sha", hex(sha.digest())).toString());
             return true;
@@ -744,7 +757,7 @@ public class TandemService extends Service {
         if (clip) {
             f.name = "The picture you copied"; f.mime = "image/png";
             f.clip = new File(ClipImages.dir(this), System.currentTimeMillis() + ".png");
-            try { f.os = new FileOutputStream(f.clip); } catch (IOException e) { Log.w(TAG, "no room for a picture", e); return; }
+            try { f.os = new FileOutputStream(f.clip); } catch (IOException e) { Log.w(TAG, "no room for a picture", e); saved(id, false); return; }
             f.sha = MessageDigest.getInstance("SHA-256");
             synchronized (incoming) { incoming.put(id, f); }
             return;
@@ -768,6 +781,7 @@ public class TandemService extends Service {
             Log.w(TAG, "cannot store " + f.mime, e);
             if (f.uri != null) getContentResolver().delete(f.uri, null, null);
             send(obj("t", "error", "text", "Your phone couldn't save " + f.name));
+            saved(id, false);
         }
     }
     private void chunk(byte[] b) {
@@ -775,8 +789,10 @@ public class TandemService extends Service {
         if (f == null) return;
         try { f.os.write(b, 4, b.length - 4); f.sha.update(b, 4, b.length - 4); }
         catch (IOException e) {
-            discard(ByteBuffer.wrap(b).getInt());
+            int id = ByteBuffer.wrap(b).getInt();
+            discard(id);
             send(obj("t", "error", "text", "Your phone couldn't save " + f.name + ". It may be out of space."));
+            saved(id, false);
         }
     }
     private void end(int id, String sha) throws IOException {
@@ -785,20 +801,35 @@ public class TandemService extends Service {
         try { f.os.close(); } catch (IOException e) { // the last piece didn't fit; this must not take the link down
             discard(id);
             send(obj("t", "error", "text", "Your phone couldn't save " + f.name + ". It may be out of space."));
+            saved(id, false);
             return;
         }
-        if (!hex(f.sha.digest()).equals(sha)) { discard(id); send(obj("t", "error", "text", f.name + " arrived damaged and was deleted.")); return; }
-        synchronized (incoming) { incoming.remove(id); }
-        if (f.clip != null) { main.post(() -> ClipImages.copy(this, f.clip, f.mime)); return; }
+        if (!hex(f.sha.digest()).equals(sha)) { discard(id); send(obj("t", "error", "text", f.name + " arrived damaged and was deleted.")); saved(id, false); return; }
+        if (f.clip != null) {
+            synchronized (incoming) { incoming.remove(id); }
+            main.post(() -> ClipImages.copy(this, f.clip, f.mime));
+            saved(id, true);
+            return;
+        }
         ContentValues v = new ContentValues();
         v.put(MediaStore.MediaColumns.IS_PENDING, 0);
-        getContentResolver().update(f.uri, v, null, null);
+        try { getContentResolver().update(f.uri, v, null, null); } catch (RuntimeException e) { // nor may this take the link down
+            Log.w(TAG, "cannot finish " + f.mime, e);
+            discard(id);
+            send(obj("t", "error", "text", "Your phone couldn't save " + f.name));
+            saved(id, false);
+            return;
+        }
+        synchronized (incoming) { incoming.remove(id); }
+        saved(id, true);
         Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(f.uri, f.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         int n = noteId.getAndIncrement();
         getSystemService(NotificationManager.class).notify(n, new Notification.Builder(this, "files").setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("Received from your Mac").setContentText(f.name).setAutoCancel(true)
             .setContentIntent(PendingIntent.getActivity(this, n, view, PendingIntent.FLAG_IMMUTABLE)).build());
     }
+    /** The Mac shows a file as sent only once it hears this. */
+    private void saved(int id, boolean ok) { send(obj("t", "fileSaved", "id", id, "ok", ok)); }
     private void discard(int id) {
         Incoming f;
         synchronized (incoming) { f = incoming.remove(id); }

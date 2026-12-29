@@ -10,8 +10,12 @@ import android.telecom.*;
 @SuppressWarnings("deprecation")
 public class CallControl extends InCallService {
     static volatile CallControl self;
-    /** Set when a call is dialled or answered from the Mac: nobody is holding the phone to their ear. */
-    static volatile boolean wantSpeaker;
+    private static volatile long speakerUntil;
+    /**
+     * When a call is dialled or answered from the Mac over Bluetooth, nobody is holding the phone to their ear. Runs out by
+     * itself: if that call never starts, the next one, perhaps made on the phone hours later, must not be out loud.
+     */
+    static void wantSpeaker(boolean on) { speakerUntil = on ? android.os.SystemClock.elapsedRealtime() + 20_000 : 0; }
 
     private final Call.Callback cb = new Call.Callback() {
         @Override public void onStateChanged(Call c, int s) { push(); }
@@ -22,7 +26,7 @@ public class CallControl extends InCallService {
     @Override public void onCallRemoved(Call c) { c.unregisterCallback(cb); push(); }
     @Override public void onCallAudioStateChanged(CallAudioState s) { holdMic(); push(); }
     @Override public boolean onUnbind(android.content.Intent i) {
-        self = null; wantSpeaker = false;
+        self = null; wantSpeaker(false);
         TandemService t = TandemService.self;
         if (t != null) t.callUpdate("idle", "", "", false, false, false);
         return super.onUnbind(i);
@@ -52,7 +56,7 @@ public class CallControl extends InCallService {
 
     /** Main thread. Hands the call to the Mac, or back to the phone. */
     void quiet(boolean on) {
-        wantSpeaker = false;
+        wantSpeaker(false);
         setMuted(on);
         CallAudioState a = getCallAudioState();
         if (on && a != null && a.getRoute() == CallAudioState.ROUTE_SPEAKER) setAudioRoute(CallAudioState.ROUTE_WIRED_OR_EARPIECE);
@@ -66,8 +70,8 @@ public class CallControl extends InCallService {
         int s = c.getState();
         CallAudioState a = getCallAudioState();
         int route = a == null ? 0 : a.getRoute();
-        if (wantSpeaker && a != null && (s == Call.STATE_DIALING || s == Call.STATE_ACTIVE)) {
-            wantSpeaker = false;
+        if (speakerUntil > android.os.SystemClock.elapsedRealtime() && a != null && (s == Call.STATE_DIALING || s == Call.STATE_ACTIVE)) {
+            wantSpeaker(false);
             if (route == CallAudioState.ROUTE_EARPIECE) setAudioRoute(CallAudioState.ROUTE_SPEAKER); // leave headsets alone
         }
         Uri h = c.getDetails().getHandle();

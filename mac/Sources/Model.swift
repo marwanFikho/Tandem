@@ -107,7 +107,9 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     private var dials = 0
     private var before: [PhoneNote] = [], lostAt = Date.distantPast // what was shown when the link last dropped
     private var gotContacts = false // since Tandem was opened; a quick switch of links can lose them
-    private var held: [URL] = []
+    private var held: [URL] = [], holds = 0
+    private var forgotten = false // the phone was reached but didn't accept this Mac
+    private var micWatch: Timer?
     private static let home = ProcessInfo.processInfo.environment["TANDEM_HOME"].map { URL(fileURLWithPath: $0) }
         ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Tandem")
     private static var contactsFile: URL { home.appendingPathComponent("contacts.json") }
@@ -148,8 +150,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         server.standbyOK = settings.bool(forKey: "phoneStandby")
         server.onConnect = { [weak self] kind, switched in
             log("linked over \(kind)\(switched ? " (switched)" : "")")
-            if switched { self?.files.dropAll() }
-            self?.server.json(["t": "hello", "name": Host.current().localizedName ?? "Mac", "resume": switched && (self?.gotContacts ?? false)])
+            self?.server.now(["t": "hello", "name": Host.current().localizedName ?? "Mac", "resume": switched && (self?.gotContacts ?? false)])
+            if switched { self?.files.linkChanged() } // after the greeting: the phone ignores anything that comes before it
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.connected = true; self.via = ProcessInfo.processInfo.environment["TANDEM_TEST_VIA"] ?? kind; self.before = self.notes; self.notes = []
@@ -163,7 +165,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
         server.onDisconnect = { [weak self] in
             log("no link")
-            self?.files.dropAll()
+            self?.files.linkChanged()
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.connected = false; self.lostAt = Date(); self.battery = nil; self.offhook = false; self.call = nil
@@ -184,6 +186,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
                                                 clipAge: (o["clipAge"] as? NSNumber).flatMap { $0.doubleValue < 0 ? nil : $0.doubleValue / 1000 })
             case "fileEnd": self.files.end(id: id, sha: o["sha"] as? String ?? "")
             case "fileCancel": self.files.drop(id)
+            case "fileSaved": self.files.answer(id: id, ok: o["ok"] as? Bool ?? false)
             default: DispatchQueue.main.async { self.handle(t, o) }
             }
         }
@@ -275,6 +278,11 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             if t == "info", wireless, !macAudio, ProcessInfo.processInfo.environment["TANDEM_PROBE_HELPER"] != nil {
                 let t0 = Date() // test runs only: start the helper with no call
                 startHelper { log("probe: helper \($0 ? "up" : "not up") after \(String(format: "%.1f", Date().timeIntervalSince(t0))) s") }
+            }
+            if t == "info" {
+                let confirms = o["v"] as? Int ?? 0 >= 7
+                settings.set(confirms, forKey: "phoneConfirms")
+                server.queue.async { self.files.confirms = confirms }
             }
             let standby = o["v"] as? Int ?? 0 >= 6
             if t == "info", settings.bool(forKey: "phoneStandby") != standby {
@@ -445,15 +453,16 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         if let i = transfers.firstIndex(where: { $0.id == t.id }) { transfers[i] = t } else { transfers.insert(t, at: 0) }
         if transfers.count > 30 { transfers.removeLast() }
         if t.incoming, t.state == .done, let u = t.url { banner("Received from your phone", t.name, file: u) }
-        if !t.incoming, t.state == .failed { banner("Not sent", "\(t.name) did not reach your phone.") }
+        if !t.incoming, t.state == .failed, !t.told { banner("Not sent", "\(t.name) did not reach your phone.") }
     }
 
     func send(_ urls: [URL]) {
         guard connected else {
             // Often a file opened with Tandem while the app is still starting: wait for the phone a little.
-            held += urls
+            held += urls; holds += 1
+            let mine = holds // files added later get their own 30 s
             DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
-                guard !self.connected, !self.held.isEmpty else { return }
+                guard self.holds == mine, !self.connected, !self.held.isEmpty else { return }
                 self.held = []
                 self.banner("Phone not connected", "Files were not sent.")
             }
@@ -506,6 +515,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
         if !number.isEmpty { c.number = number }
         if !name.isEmpty { c.name = name }
+        if first, ringing, callsOnMac, canTalkHere, Machine.deaf { c.note = Self.lidShut } // in time to open it
+        if !ringing, c.note == Self.lidShut { c.note = nil }
         switch state {
         case "ringing": if control { c.phase = .ringing }
         case "dialing": offhook = true
@@ -552,9 +563,9 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
             let ok = (try? p.run()) != nil
             if ok { DispatchQueue.global().asyncAfter(deadline: .now() + 15) { if p.isRunning { p.terminate() } }; p.waitUntilExit() }
-            let why = !ok ? "failed, couldn't run" : [0: "ok", 2: "failed, no connection", 3: "failed, macOS keeps adb off the local network"][p.terminationStatus] ?? "failed"
+            let why = !ok ? "failed, couldn't run" : [0: "ok", 2: "failed, no connection", 3: "failed, macOS keeps adb off the local network", 4: "failed, the phone no longer accepts this Mac"][p.terminationStatus] ?? "failed"
             if at != "ready", at != "fresh" { log("call audio helper start by \(at == nil ? "cable" : "Wi-Fi"): \(why)") }
-            DispatchQueue.main.async(execute: done)
+            DispatchQueue.main.async { if at?.contains(":") == true { self.forgotten = ok && p.terminationStatus == 4 }; done() }
         }
     }
     /// Starts the helper. If the phone can, it turns wireless debugging on for the length of the call and says where
@@ -591,7 +602,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     }
     private func debugReady(_ host: String, _ port: Int) {
         guard starting, !host.isEmpty, port > 0 else { return }
-        runBridge("\(host):\(port)") { }
+        runBridge("\(host):\(port)") { if self.forgotten, self.starting { self.helperDone(false) } } // no use waiting
     }
     /// `auto` means the call was meant for this Mac from the start (see fellBack).
     func moveAudio(toMac: Bool, auto: Bool = false) {
@@ -601,10 +612,11 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             onPhone()
             return server.json(["t": "callAudio", "on": false])
         }
-        guard !overBluetooth else {
+        if let why = overBluetooth ? "Talking on this Mac needs Wi-Fi." : Machine.deaf ? Self.lidShut : nil {
+            log("call kept on the phone: \(overBluetooth ? "no Wi-Fi" : "the lid is closed, so this Mac's mic is off")")
             audio.stop()
-            if auto { return fellBack("Talking on this Mac needs Wi-Fi.") }
-            call?.note = "Talking on this Mac needs Wi-Fi. The call is on your phone."
+            if auto { return fellBack(why) }
+            call?.note = why + " The call is on your phone."
             return
         }
         audio.prepare()
@@ -615,7 +627,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
                 if ok { return self.moveAudio(toMac: true) }
                 self.audio.stop() // it was only being got ready
                 if auto, self.overBluetooth { return self.fellBack("Talking on this Mac needs Wi-Fi.") }
-                self.call?.note = self.wireless ? "Couldn't start call audio, so the call is on your phone. Are both on the same Wi-Fi?"
+                self.call?.note = self.forgotten ? "Your phone no longer accepts this Mac for calls (it forgets after 7 days without one). Plug it in by USB with USB debugging on, tap Allow, then try again."
+                    : self.wireless ? "Couldn't start call audio, so the call is on your phone. Are both on the same Wi-Fi?"
                     : "To talk on this Mac, put the phone on the same Wi-Fi, or plug it in by USB once, then try again."
             }
         }
@@ -636,7 +649,10 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     }
     /// The phone's reply: call sound is flowing, or why it isn't.
     private func audioAnswer(_ on: Bool, _ why: String) {
-        guard call != nil else { return log("call sound \(on ? "on" : "off") with no call here \(why)") }
+        guard call != nil else {
+            if on { server.json(["t": "callAudio", "on": false]) } // or the phone keeps its mic off for a call that's over
+            return log("call sound \(on ? "on" : "off") with no call here \(why)")
+        }
         guard on else {
             if why.isEmpty {
                 // The answer to "to phone" can arrive after the call was already sent back here.
@@ -655,8 +671,21 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
             if let why { self.moveAudio(toMac: false); self.fellBack(why) }
             else {
                 self.call?.audioHere = true; self.call?.note = nil
+                self.watchMic()
                 log("sound on this Mac \(String(format: "%.1f", Date().timeIntervalSince(self.askedAt))) s after dialing or answering")
             }
+        }
+    }
+
+    private static let lidShut = "This MacBook's lid is closed, which turns its mic off. Open it, or use a headset."
+    /// Closing the lid during a call cuts the mic off without a sign, and the other person hears nothing.
+    private func watchMic() {
+        micWatch?.invalidate()
+        micWatch = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] t in
+            guard let self, self.call?.audioHere == true else { return t.invalidate() }
+            let why = "They can't hear you. " + Self.lidShut, deaf = Machine.deaf
+            if deaf, self.call?.note == nil { log("the lid was closed during the call"); self.call?.note = why }
+            if !deaf, self.call?.note == why { self.call?.note = nil }
         }
     }
 

@@ -10,6 +10,7 @@ X=(); [[ -n $TANDEM_TEST_CALL ]] && X=(--env TANDEM_TEST_CALL=1)
 [[ -n $TANDEM_TEST_VIA ]] && X+=(--env TANDEM_TEST_VIA=$TANDEM_TEST_VIA)
 [[ -n $TANDEM_TEST_MIRROR ]] && X+=(--env TANDEM_TEST_MIRROR=1)
 [[ -n $TANDEM_TEST_CLIP ]] && X+=(--env TANDEM_TEST_CLIP=1)
+[[ -n $TANDEM_TEST_LID ]] && X+=(--env TANDEM_TEST_LID=$TANDEM_TEST_LID) # a file; while it exists, the lid counts as closed
 open -n $X --env TANDEM_HOME=$T/home --env TANDEM_DOWNLOADS=$T/dl --env TANDEM_PORT=$PORT --stderr $T/mac.log $APP
 for i in {1..50}; do nc -z 127.0.0.1 $PORT 2>/dev/null && break; sleep 0.2; done
 lsof -nP -tiTCP:$PORT -sTCP:LISTEN > $T/pid

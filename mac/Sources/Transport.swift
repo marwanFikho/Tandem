@@ -131,6 +131,7 @@ final class BluetoothDialer: NSObject, IOBluetoothRFCOMMChannelDelegate, CBCentr
     private var device: IOBluetoothDevice?
     private var channel: IOBluetoothRFCOMMChannel?
     private var pipe: BluetoothTransport?
+    private var napping = false
     private var attempt = 0, busy = false, distrust = false, asked = false, tries = 0, strangers = 0
     private var watching: IOBluetoothUserNotification?
     private var central: CBCentralManager?
@@ -170,6 +171,11 @@ final class BluetoothDialer: NSObject, IOBluetoothRFCOMMChannelDelegate, CBCentr
 
     private func go() {
         guard ready, !busy, wanted(), let a = address(), let d = IOBluetoothDevice(addressString: a) else { return }
+        // A sleeping Mac gets up for a few seconds now and then. Calling the phone then is no use to anyone, and if the phone is
+        // away the Mac is asleep again before "no answer" arrives, which wakes it for the next try: every 10 seconds, all night.
+        let nap = Machine.halfAwake
+        if nap != napping { napping = nap; log("Bluetooth link: \(nap ? "waiting for this Mac to wake up" : "this Mac is awake")") }
+        guard !nap else { return schedule(15) }
         busy = true; asked = false; attempt += 1; device = d
         let mine = attempt
         if d.isConnected() { connected() } else {

@@ -10,6 +10,7 @@ struct Transfer: Identifiable {
     var moved: Int64 = 0
     var state = State.running
     var url: URL?
+    var told = false // it failed and the phone has already said why
 }
 
 /// Sends and receives files over the encrypted link. Runs on the server queue; `report` hops to main.
@@ -23,8 +24,13 @@ final class FileMover {
     private let server: Server
     private var incoming: [Int: Incoming] = [:]
     private var nextId = 1
-    private var waiting: [(URL, Int, Transfer, Bool, Bool)] = []
+    private struct Job { let url: URL; var t: Transfer; let clip, temporary: Bool; var tries = 0 }
+    private var waiting: [Job] = []
     private var sending = false
+    /// The file being sent: what to do when the phone answers, and when the link changes.
+    private var current: (id: Int, answer: (Bool) -> Void, moved: () -> Void)?
+    /// The phone says when it has saved a file, so only then is it done. Versions of Tandem before 0.23 don't.
+    var confirms = settings.bool(forKey: "phoneConfirms")
     var report: (Transfer) -> Void = { _ in }
     var copied: (URL, Double) -> Void = { _, _ in } // a picture copied on the phone; called on main, the file is deleted afterwards
     static let folder = ProcessInfo.processInfo.environment["TANDEM_DOWNLOADS"].map { URL(fileURLWithPath: $0) }
@@ -39,53 +45,77 @@ final class FileMover {
     func send(_ url: URL, clip: Bool = false, temporary: Bool = false) {
         server.queue.async { [self] in
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { Int64($0) } ?? 0
-            let id = nextId; nextId += 1
-            let t = Transfer(id: "out\(id)-\(UUID().uuidString)", name: url.lastPathComponent, incoming: false, size: size)
+            let t = Transfer(id: "out-\(UUID().uuidString)", name: url.lastPathComponent, incoming: false, size: size)
             if !clip { report(t) }
-            waiting.append((url, id, t, clip, temporary))
+            waiting.append(Job(url: url, t: t, clip: clip, temporary: temporary))
             pump()
         }
     }
 
     private func pump() {
         guard !sending, !waiting.isEmpty else { return }
-        let (url, id, t0, clip, temporary) = waiting.removeFirst()
+        var job = waiting.removeFirst()
         func report(_ t: Transfer) {
-            if !clip { self.report(t) }
-            if clip || temporary, t.state != .running { try? FileManager.default.removeItem(at: url) }
+            if !job.clip { self.report(t) }
+            if job.clip || job.temporary, t.state != .running { try? FileManager.default.removeItem(at: job.url) }
         }
-        guard let peer = server.active, let h = try? FileHandle(forReadingFrom: url) else {
-            var t = t0; t.state = .failed; report(t); return pump()
+        guard let peer = server.active, let h = try? FileHandle(forReadingFrom: job.url) else {
+            job.t.state = .failed; report(job.t); return pump()
         }
         sending = true
-        var t = t0, hash = SHA256(), lastReport = Date()
-        func finish(_ ok: Bool) {
+        let id = nextId; nextId += 1 // a new one for each try, so a late answer to an earlier one is ignored
+        var hash = SHA256(), lastReport = Date(), over = false
+        job.t.moved = 0
+        func finish(_ ok: Bool, told: Bool = false) {
+            guard !over else { return }
+            over = true; current = nil
             try? h.close()
-            t.state = ok ? .done : .failed
-            report(t); sending = false; pump()
+            job.t.state = ok ? .done : .failed; job.t.told = told
+            log("file to phone: \(ok ? confirms ? "saved there" : "sent" : "failed")")
+            report(job.t); sending = false; pump()
         }
-        // Everything goes to the link the file started on: after a switch, the new one must not hear about half a file.
-        func tell(_ o: [String: Any]) { if let d = try? JSONSerialization.data(withJSONObject: o) { peer.send(0, d) } }
+        /// The phone has dropped what it had of this file. If there is another link, start over on it.
+        func moved() {
+            guard !over else { return }
+            guard job.tries < 3, server.active != nil else { return finish(false) }
+            over = true; current = nil
+            try? h.close()
+            log("link changed while sending a file; starting it again")
+            job.tries += 1
+            waiting.insert(job, at: 0)
+            sending = false; pump()
+        }
+        /// A link that breaks is replaced a moment later, and then `moved` is called.
+        func broken() { server.queue.asyncAfter(deadline: .now() + 1) { finish(false) } }
+        current = (id, { ok in finish(ok, told: !ok) }, moved)
+        func tell(_ o: [String: Any], _ done: @escaping (Bool) -> Void = { _ in }) { if let d = try? JSONSerialization.data(withJSONObject: o) { peer.send(0, d, done: done) } }
         func step() {
+            guard !over else { return }
             let chunk: Data
             do { chunk = try h.read(upToCount: peer.pipe.kind == "Bluetooth" ? 8 << 10 : 64 << 10) ?? Data() } catch {
                 tell(["t": "fileCancel", "id": id]); return finish(false)
             }
             if chunk.isEmpty {
-                tell(["t": "fileEnd", "id": id, "sha": hash.finalize().hex])
-                return finish(true)
+                return tell(["t": "fileEnd", "id": id, "sha": hash.finalize().hex]) { [self] ok in
+                    guard ok else { return broken() }
+                    guard confirms else { return finish(true) }
+                    server.queue.asyncAfter(deadline: .now() + 60) { finish(false) }
+                }
             }
             hash.update(data: chunk)
             peer.send(1, Data.be32(id) + chunk) { ok in
-                guard ok else { return finish(false) }
-                t.moved += Int64(chunk.count)
-                if Date().timeIntervalSince(lastReport) > 0.2 { lastReport = Date(); report(t) }
+                guard !over else { return }
+                guard ok else { return broken() }
+                job.t.moved += Int64(chunk.count)
+                if Date().timeIntervalSince(lastReport) > 0.2 { lastReport = Date(); report(job.t) }
                 step()
             }
         }
-        tell(["t": "fileStart", "id": id, "name": t.name, "size": t.size, "clip": clip])
+        tell(["t": "fileStart", "id": id, "name": job.t.name, "size": job.t.size, "clip": job.clip])
         step()
     }
+    /// The phone saved the file, or couldn't.
+    func answer(id: Int, ok: Bool) { if let c = current, c.id == id { c.answer(ok) } }
 
     // MARK: receiving
 
@@ -110,6 +140,7 @@ final class FileMover {
         var t = Transfer(id: "in\(id)-\(UUID().uuidString)", name: Self.safeName(name), incoming: true, size: size)
         let part = Self.folder.appendingPathComponent(".\(UUID().uuidString).part")
         try? FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
+        _ = tidied
         guard FileManager.default.createFile(atPath: part.path, contents: nil),
               let h = try? FileHandle(forWritingTo: part) else { t.state = .failed; return report(t) }
         let f = Incoming(t: t, handle: h, part: part)
@@ -155,7 +186,16 @@ final class FileMover {
         report(t)
     }
 
-    func dropAll() { incoming.keys.forEach(drop) }
+    /// Another link is in use, or none: neither side carries on with half a file. Call after the new link has been greeted.
+    func linkChanged() { incoming.keys.forEach(drop); current?.moved() }
+
+    /// Halves of files from an earlier run that ended in the middle of one. Only touches names that Tandem gives them.
+    private lazy var tidied: Void = {
+        for u in (try? FileManager.default.contentsOfDirectory(at: Self.folder, includingPropertiesForKeys: nil)) ?? []
+        where u.pathExtension == "part" && UUID(uuidString: String(u.deletingPathExtension().lastPathComponent.dropFirst())) != nil && u.lastPathComponent.hasPrefix(".") {
+            try? FileManager.default.removeItem(at: u)
+        }
+    }()
 }
 
 extension Sequence where Element == UInt8 {

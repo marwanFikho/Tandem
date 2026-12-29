@@ -13,8 +13,10 @@ import android.widget.*;
 import java.util.Locale;
 
 public class MainActivity extends Activity {
-    static final String[] PERMS = {Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_CALL_LOG,
-        Manifest.permission.ANSWER_PHONE_CALLS, Manifest.permission.CALL_PHONE, Manifest.permission.READ_CONTACTS, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.NEARBY_WIFI_DEVICES};
+    private static final String[] PERMS = java.util.Arrays.stream(new String[]{Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_CALL_LOG,
+        Manifest.permission.ANSWER_PHONE_CALLS, Manifest.permission.CALL_PHONE, Manifest.permission.READ_CONTACTS, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.NEARBY_WIFI_DEVICES})
+        // Android 12 has no such permissions, so it would say no to them for ever.
+        .filter(p -> Build.VERSION.SDK_INT >= 33 || !p.equals(Manifest.permission.POST_NOTIFICATIONS) && !p.equals(Manifest.permission.NEARBY_WIFI_DEVICES)).toArray(String[]::new);
     static volatile boolean visible;
     private LinearLayout col;
 
