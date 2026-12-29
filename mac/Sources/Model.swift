@@ -219,9 +219,10 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
                 guard let self, self.bluetoothUp != up else { return }
                 log("bluetooth link \(up ? "up" : "down")")
                 self.bluetoothUp = up
-                if !up { self.radio.kick(after: 0.5) }
+                if up { self.radio.met() } else { self.radio.kick(after: 0.5) }
             }
         }
+        server.onStranger = { [weak self] in DispatchQueue.main.async { self?.radio.stranger() } }
         server.start()
 
         radio.wanted = { [weak self] in self.map { !$0.bluetoothUp && (!$0.connected || settings.bool(forKey: "phoneStandby")) } ?? false }

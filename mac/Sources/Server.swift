@@ -97,6 +97,8 @@ final class Server {
     var onConnect: (String, Bool) -> Void = { _, _ in }
     var onDisconnect: () -> Void = {}
     var onBluetooth: (Bool) -> Void = { _ in }
+    /// A Bluetooth connection ended before the phone proved to be Tandem.
+    var onStranger: () -> Void = {}
     var onFrame: (UInt8, Data) -> Void = { _, _ in }
     var onError: (String?) -> Void = { _ in }
 
@@ -191,8 +193,9 @@ final class Server {
         }
         p.onClose = { [weak self, weak p] in
             guard let self else { return }
-            self.pending[id] = nil
+            let stranger = self.pending.removeValue(forKey: id) != nil // still waiting for the handshake
             guard let p else { return }
+            if stranger, p.pipe.kind == "Bluetooth" { self.onStranger() }
             if self.spare === p { self.spare = nil; self.tellBluetooth() }
             guard self.active === p else { return }
             self.active = self.spare

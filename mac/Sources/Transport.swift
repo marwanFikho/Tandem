@@ -131,7 +131,7 @@ final class BluetoothDialer: NSObject, IOBluetoothRFCOMMChannelDelegate, CBCentr
     private var device: IOBluetoothDevice?
     private var channel: IOBluetoothRFCOMMChannel?
     private var pipe: BluetoothTransport?
-    private var attempt = 0, busy = false, distrust = false, asked = false, tries = 0
+    private var attempt = 0, busy = false, distrust = false, asked = false, tries = 0, strangers = 0
     private var watching: IOBluetoothUserNotification?
     private var central: CBCentralManager?
     /// Permission given and Bluetooth on. IOBluetooth blocks the calling thread until permission is decided, so it must not be touched before.
@@ -208,6 +208,18 @@ final class BluetoothDialer: NSObject, IOBluetoothRFCOMMChannelDelegate, CBCentr
         d?.closeConnection()
         if first { timer?.invalidate(); reconnect(d, 20) }
     }
+    /// The channel opened, but whatever answered wasn't Tandem. The phone hands out channels anew when its Bluetooth restarts,
+    /// so the remembered one can belong to another app, which accepts the connection and says nothing. Look it up again.
+    func stranger() {
+        guard !busy, wanted() else { return }
+        log("Bluetooth link: Tandem didn't answer on channel \(settings.integer(forKey: "btChannel"))")
+        distrust = true; strangers += 1
+        device?.closeConnection()
+        // The lookup normally settles it. If not (a wrong pairing code, say), don't keep hammering.
+        if strangers == 1 { timer?.invalidate(); reconnect(device, 20) } else { schedule(min(15 * pow(2, Double(min(strangers, 5) - 1)), 300)) }
+    }
+    /// Tandem answered.
+    func met() { strangers = 0 }
     /// A lookup on a connection that is still closing is never answered, so wait until it's gone (at most 5 seconds).
     private func reconnect(_ d: IOBluetoothDevice?, _ left: Int) {
         if left > 0, d?.isConnected() == true { return DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.reconnect(d, left - 1) } }
