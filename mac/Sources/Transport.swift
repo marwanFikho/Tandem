@@ -238,9 +238,10 @@ final class BluetoothDialer: NSObject, IOBluetoothRFCOMMChannelDelegate, CBCentr
         busy = false
         pipe = nil
         channel?.close(); channel = nil
-        // Paging an absent phone can disturb Bluetooth headphones, so back off.
+        // Paging an absent phone can disturb Bluetooth headphones, so back off, and much sooner while some are in use.
         tries += 1
-        schedule(urgent() ? (tries < 20 ? 3 : 15) : min(15 * pow(2, Double(min(tries, 5))), 300))
+        let worn = tries > 3 && Sound.devices().contains(where: Sound.isBluetooth)
+        schedule(urgent() ? (worn ? 60 : tries < 20 ? 3 : 15) : min(15 * pow(2, Double(min(tries, 5))), 300))
     }
 
     @objc func connectionComplete(_ d: IOBluetoothDevice!, status: IOReturn) {

@@ -6,7 +6,7 @@ cd "${0:A:h}"; T=$1; PORT=${TANDEM_TEST_PORT:-47999}; APP=${TANDEM_TEST_APP:-$PW
 rm -rf "${T:?}"/{home,dl,cls}; mkdir -p $T/{home,dl,cls}
 javac -d $T/cls ../android/src/dev/tandem/phone/Link.java FakePhone.java || exit 1
 export TANDEM_HOME=$T/home TANDEM_DOWNLOADS=$T/dl TANDEM_PORT=$PORT
-X=(); [[ -n $TANDEM_TEST_CALL ]] && X=(--env TANDEM_TEST_CALL=1)
+X=(); [[ -n $TANDEM_TEST_CALL ]] && X=(--env TANDEM_TEST_CALL=$TANDEM_TEST_CALL) # "dial": the Mac makes a call; anything else: it answers one
 [[ -n $TANDEM_TEST_VIA ]] && X+=(--env TANDEM_TEST_VIA=$TANDEM_TEST_VIA)
 [[ -n $TANDEM_TEST_MIRROR ]] && X+=(--env TANDEM_TEST_MIRROR=1)
 [[ -n $TANDEM_TEST_CLIP ]] && X+=(--env TANDEM_TEST_CLIP=1)

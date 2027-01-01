@@ -101,6 +101,10 @@ public class FakePhone {
             // Behave like a phone with call control, so the Mac's call panel can be tried by hand.
             if (s.contains("\"answer\"") || s.contains("\"dial\"")) {
                 muted = false; speaker = s.contains("\"speaker\":true");
+                // Out loud only when the Mac can't be used to talk.
+                String lid = System.getenv("TANDEM_TEST_LID");
+                boolean loud = "Bluetooth".equals(System.getenv("TANDEM_TEST_VIA")) || lid != null && new File(lid).exists();
+                check("call starts " + (loud ? "on the phone's speaker" : "without the phone's speaker"), speaker == loud);
                 if (s.contains("\"dial\"")) { number = s.replaceAll(".*\"number\":\"([^\"]*)\".*", "$1"); call(l, "dialing"); Thread.sleep(3000); }
                 call(l, "offhook");
             }
@@ -152,7 +156,8 @@ public class FakePhone {
             File f = new File(dl, "photo.bin");
             check("phone to Mac file arrives intact, path stripped", f.exists() && Arrays.equals(java.nio.file.Files.readAllBytes(f.toPath()), data));
             check("damaged file discarded", dl.list().length == 1);
-            l.json("{\"t\":\"call\",\"state\":\"ringing\",\"number\":\"+15550100199\",\"name\":\"Test Contact\"}");
+            if (!"dial".equals(System.getenv("TANDEM_TEST_CALL"))) // else the Mac makes the call
+                l.json("{\"t\":\"call\",\"state\":\"ringing\",\"number\":\"+15550100199\",\"name\":\"Test Contact\"}");
         });
     }
 }

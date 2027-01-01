@@ -50,6 +50,8 @@ final class CallAudio {
     private var live = false // on `work`: the call's sound is here, rather than only being got ready
     private let work = DispatchQueue(label: "tandem.audio", qos: .userInteractive)
     private var engine: AVAudioEngine?
+    private var headset: HeadsetMic? // instead of the engine's own mic, see there
+    private var sour = false // on `work`: getting ready failed during this call, so leave it to start()
     private var timer: DispatchSourceTimer?
     private var watch: NSObjectProtocol?
     private let heard = Ring(16000), mic = Ring(48000)
@@ -66,9 +68,9 @@ final class CallAudio {
     func prepare() {
         guard quietTest || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
         work.async {
-            guard self.engine == nil else { return }
+            guard self.engine == nil, !self.sour else { return }
             self.session += 1; self.live = false; self.opens = 0
-            do { try self.open() } catch { self.close(); return log("audio not ready early: \(error.localizedDescription)") }
+            do { try self.open() } catch { self.close(); self.sour = true; return log("audio not ready early: \(error.localizedDescription)") }
             let mine = self.session
             self.work.asyncAfter(deadline: .now() + 25) { if self.session == mine, !self.live, self.engine != nil { log("call sound never came; mic closed"); self.close() } }
         }
@@ -87,6 +89,8 @@ final class CallAudio {
                     self.live = true
                     if self.resume() { log("call audio was ready") }
                     else { self.opens = 0; do { try self.open() } catch { self.close(); self.live = false; why = "This Mac's audio couldn't start: \(error.localizedDescription)" } }
+                    self.sour = why != nil
+                    if let why { log("call audio failed: \(why)") }
                 }
                 DispatchQueue.main.async { done(why) }
             }
@@ -96,8 +100,8 @@ final class CallAudio {
     func stop() {
         work.async {
             self.session += 1
-            self.live = false
-            guard self.engine != nil else { return }
+            self.live = false; self.sour = false
+            guard self.engine != nil || self.headset != nil else { return }
             log("call audio off: \(self.received) blocks in, \(self.gaps) gaps, cushion \(self.cushion / 16) ms, peak \(self.peak), voice level \(self.level(self.before)) raised to \(self.level(self.after)) dB; \(self.sent) blocks out, mic peak \(self.micPeak), opened \(self.opens) times, mic mode \(AVCaptureDevice.activeMicrophoneMode.rawValue)")
             self.close()
         }
@@ -119,50 +123,45 @@ final class CallAudio {
     /// Test runs only: stops the engine without a word.
     func pause() { work.async { self.engine?.stop() } }
 
-    private func close() {
+    /// A headset's mic can stay open while the rest is opened anew: every time it closes, the headset changes modes.
+    private func close(mic: Bool = true) {
         timer?.cancel(); timer = nil
         if let w = watch { NotificationCenter.default.removeObserver(w); watch = nil }
         engine?.stop(); engine = nil
+        if mic { headset?.stop(); headset = nil }
     }
 
     /// macOS stops the engine when headphones are plugged in, but also when echo cancellation switches the built-in mic's
     /// mode, which happens shortly after opening and again after closing. Building a new engine for that would only set off
     /// the next switch, over and over, so carry on with the same one unless the mic or speakers are different ones.
     private func changed(_ e: AVAudioEngine, _ was: [AudioObjectID]) {
-        let same = Self.devices() == was
+        let same = Sound.devices() == was
         log("audio interrupted, \(same ? "same" : "other") mic and speakers")
         if same {
             if e.isRunning { return }
             e.prepare()
             do { return try e.start() } catch { log("audio couldn't carry on: \(error.localizedDescription)") }
-        }
+        } else if Sound.devices().contains(where: Sound.isBluetooth) { usleep(500_000) } // its mic and speaker arrive one after the other
         reopen(8)
     }
-    /// Headphones that were just connected or taken off can take a moment to be usable.
+    /// Headphones that were just connected or taken off can take a moment to be usable. Few, slow tries for Bluetooth ones:
+    /// each can make them change modes.
     private func reopen(_ tries: Int) {
-        do { return try open() } catch { close(); log("audio restart failed: \(error.localizedDescription)") }
+        do { return try open() } catch { close(mic: !live || tries == 0); log("audio restart failed: \(error.localizedDescription)") }
         guard live else { return } // start() will try again
         guard tries > 0 else { return DispatchQueue.main.async { self.lost() } }
-        let mine = session
-        work.asyncAfter(deadline: .now() + 0.4) { if self.session == mine { self.reopen(tries - 1) } }
+        let mine = session, slow = HeadsetMic.inUse != nil
+        work.asyncAfter(deadline: .now() + (slow ? 1.5 : 0.4)) { if self.session == mine { self.reopen(slow ? min(tries - 1, 1) : tries - 1) } }
     }
-    /// The Mac's current mic and speakers.
-    private static func devices() -> [AudioObjectID] {
-        [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice].map {
-            var a = AudioObjectPropertyAddress(mSelector: $0, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-            var id = AudioObjectID(0), n = UInt32(MemoryLayout<AudioObjectID>.size)
-            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &n, &id)
-            return id
-        }
-    }
-
     private func open() throws {
-        close()
-        let e = AVAudioEngine()
+        let direct = quietTest ? nil : HeadsetMic.inUse
+        close(mic: direct == nil || headset?.id != direct)
         opens += 1
+        if let direct, headset == nil { headset = try HeadsetMic(direct) { [mic] p, n in mic.push(p, n) } }
+        let e = AVAudioEngine()
         engine = e
         let voice = AVAudioFormat(standardFormatWithSampleRate: Self.rate, channels: 1)!
-        if !quietTest {
+        if !quietTest, headset == nil {
             do {
                 try e.inputNode.setVoiceProcessingEnabled(true) // removes the caller's voice from what the mic picks up
                 if Self.probing { e.inputNode.isVoiceProcessingBypassed = true } // so that room noise shows the mic is live
@@ -176,7 +175,7 @@ final class CallAudio {
         }
         e.attach(source)
         e.connect(source, to: e.mainMixerNode, format: voice)
-        if quietTest { e.mainMixerNode.outputVolume = 0 } else {
+        if let headset { pump(from: headset.rate, to: voice) } else if quietTest { e.mainMixerNode.outputVolume = 0 } else {
             let f = e.inputNode.outputFormat(forBus: 0)
             guard f.sampleRate > 0, f.channelCount > 0 else { throw NSError(domain: "Tandem", code: 1, userInfo: [NSLocalizedDescriptionKey: "no microphone found"]) }
             let sink = AVAudioSinkNode { [mic] _, n, list in
@@ -187,13 +186,13 @@ final class CallAudio {
             e.connect(e.inputNode, to: sink, format: f)
             pump(from: f.sampleRate, to: voice)
         }
-        let using = Self.devices()
+        let using = Sound.devices()
         e.prepare()
         try e.start()
         watch = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: e, queue: nil) { [weak self] _ in
             self?.work.async { if let self, self.engine === e { self.changed(e, using) } }
         }
-        log("call audio on, mic at \(quietTest ? 0 : e.inputNode.outputFormat(forBus: 0).sampleRate) Hz")
+        log("call audio on, \(headset == nil ? "" : "Bluetooth headset, ")mic at \(quietTest ? 0 : headset?.rate ?? e.inputNode.outputFormat(forBus: 0).sampleRate) Hz")
     }
 
     private func render(_ p: UnsafeMutablePointer<Float>, _ n: Int) {

@@ -147,6 +147,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         if ProcessInfo.processInfo.environment["TANDEM_HOME"] == nil { c.requestAuthorization(options: [.alert, .sound]) { ok, e in if !ok { log("notifications not allowed: \(String(describing: e))") } } }
 
         if ProcessInfo.processInfo.environment["TANDEM_HOME"] == nil { runBridge("fresh") { } }
+        if ProcessInfo.processInfo.environment["TANDEM_TEST_CALL"] == "dial" { DispatchQueue.main.asyncAfter(deadline: .now() + 7) { self.dial("+1 555 010 0188") } }
         server.standbyOK = settings.bool(forKey: "phoneStandby")
         server.onConnect = { [weak self] kind, switched in
             log("linked over \(kind)\(switched ? " (switched)" : "")")
@@ -214,7 +215,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         audio.lost = { [weak self] in
             guard let self, self.call?.toMac == true else { return }
             self.moveAudio(toMac: false)
-            self.fellBack("This Mac's mic or speakers stopped working.")
+            self.fellBack("This Mac's mic or speakers stopped working.", during: true)
         }
         audio.send = { [weak self] d in guard let s = self?.server else { return }; s.queue.async { s.active?.send(3, d) } }
         server.onBluetooth = { [weak self] up in
@@ -547,7 +548,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         if !up { offs = 0 }
         if !up, call?.toMac == true {
             onPhone()
-            fellBack("The link to the call was lost.")
+            fellBack("The link to the call was lost.", during: true)
         }
         // The helper stops when the phone restarts. If the phone happens to be plugged in, bring it back quietly.
         if first, !up, !starting, settings.bool(forKey: "helperUsed") { runBridge(nil) { } }
@@ -585,7 +586,7 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     /// A call looks likely: someone is typing a number or being asked whether to call. Starting the phone's helper now means
     /// sound is there as soon as the call is. The phone turns it all off again after 30 s if there is no call.
     func getReady() {
-        guard call == nil, callsOnMac, canTalkHere, wireless, !starting, Date().timeIntervalSince(readied) > 15 else { return }
+        guard call == nil, callsOnMac, canTalkHere, !Machine.deaf, wireless, !starting, Date().timeIntervalSince(readied) > 15 else { return }
         if macAudio, Date().timeIntervalSince(readied) > 40 { return } // running anyway, by cable
         readied = Date()
         log("getting ready for a call")
@@ -636,11 +637,15 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         call?.note = "Moving the call to this Mac…"
         server.json(["t": "callAudio", "on": true])
     }
-    /// The call was meant for this Mac but is on the phone. The phone's speaker only comes on by itself over Bluetooth, where
-    /// talking on this Mac isn't possible; over Wi-Fi it's a surprise, so the Speaker button is left to the user.
-    private func fellBack(_ why: String) {
-        if overBluetooth { server.json(["t": "speaker", "on": true]) }
-        call?.note = why + (overBluetooth ? " The call is on your phone's speaker." : " The call is on your phone; press Speaker to hear it out loud.")
+    /// Whether a call started here should be on the phone's speaker: over Bluetooth, or with the lid closed and no headset,
+    /// talking on this Mac isn't possible, and nobody is holding the phone to their ear.
+    private var outLoud: Bool { overBluetooth || Machine.deaf }
+    /// The call was meant for this Mac but is on the phone. Where talking on this Mac could have worked, the phone's speaker
+    /// would be a surprise, so that is left to the user; so is a private talk on a headset that broke off (`during` the call).
+    private func fellBack(_ why: String, during: Bool = false) {
+        let loud = during ? overBluetooth : outLoud
+        if loud { server.json(["t": "speaker", "on": true]) }
+        call?.note = why + (loud ? " The call is on your phone's speaker." : " The call is on your phone; press Speaker to hear it out loud.")
     }
     /// Closes this Mac's mic: the call is using the phone's.
     private func onPhone() {
@@ -689,15 +694,21 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
         }
     }
 
+    /// Decides where a call being dialled or answered here will be.
+    private func aim() {
+        let here = callsOnMac && canTalkHere
+        wantMac = here && !Machine.deaf
+        if here, !wantMac { call?.note = "The lid is closed, so this call is on your phone's speaker." }
+    }
     func dial(_ raw: String, name: String = "") {
         let number = raw.filter { "0123456789+*#".contains($0) }
         guard !number.isEmpty, call == nil else { return }
         guard connected else { return banner("Can't call", "Your phone isn't connected.") }
         call = Call(phase: .dialing, number: number, name: name, handledHere: true)
-        wantMac = callsOnMac && canTalkHere
-        log("dialing over \(via), to talk on \(wantMac ? "this Mac" : "the phone"): default \(callsOnMac ? "Mac" : "phone"), helper \(macAudio ? "up" : "down"), wireless \(wireless)")
+        aim()
+        log("dialing over \(via), to talk on \(wantMac ? "this Mac" : outLoud ? "the phone's speaker" : "the phone"): default \(callsOnMac ? "Mac" : "phone"), helper \(macAudio ? "up" : "down"), wireless \(wireless), lid closed \(Machine.deaf)")
         if wantMac, macAudio, Date().timeIntervalSince(readied) < 40 { server.json(["t": "helper", "on": true]) } // or it could stop just as the call starts
-        server.json(["t": "dial", "number": number, "speaker": overBluetooth])
+        server.json(["t": "dial", "number": number, "speaker": outLoud])
         askedAt = Date()
         if wantMac { audio.prepare() }
         // If the phone refuses, nothing ever goes off-hook; don't leave the panel up.
@@ -709,8 +720,8 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
     func answer() {
         call?.handledHere = true
         stopRinging()
-        wantMac = callsOnMac && canTalkHere
-        server.json(["t": "answer", "speaker": overBluetooth])
+        aim()
+        server.json(["t": "answer", "speaker": outLoud])
         askedAt = Date()
         if wantMac, call != nil { audio.prepare() }
     }
@@ -765,18 +776,23 @@ final class Model: NSObject, ObservableObject, UNUserNotificationCenterDelegate 
 
     private func callChanged(_ old: Call?) {
         if call?.phase == .ringing, old?.phase != .ringing { startRinging() }
-        if ProcessInfo.processInfo.environment["TANDEM_TEST_CALL"] != nil, old == nil, call != nil { testCall() }
+        if ProcessInfo.processInfo.environment["TANDEM_TEST_CALL"] != nil, old == nil, call != nil { testCall(dialled: call?.phase == .dialing) }
         if call?.phase != .ringing { stopRinging() }
-        if old == nil, call != nil, callsOnMac, canTalkHere, !macAudio { startHelper { _ in } } // get ready while it rings
+        // Get ready while it rings. With the lid closed there's no use, unless it's opened to answer.
+        if old == nil, call != nil, callsOnMac, canTalkHere, !macAudio, call?.phase == .ringing || !Machine.deaf { startHelper { _ in } }
         if call == nil, old != nil { offs = 0; wantMac = false; audio.stop() }
         if call?.phase == .ringing, let old, old.phase != .ringing { CallPanel.shared.show(true) } // a second call, perhaps with the banner hidden
         if call != nil { asking = nil } // a call that comes in replaces the question
         if (call == nil) != (old == nil) { CallPanel.shared.show(call != nil, after: 0.8) }
     }
     /// Test runs only: answer here, hand to the phone, take back, mute, hang up.
-    private func testCall() {
+    private func testCall(dialled: Bool) {
         func at(_ s: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: f) }
         func say(_ s: String) { log("test \(s): toMac=\(call?.toMac ?? false) audioHere=\(call?.audioHere ?? false) muted=\(call?.muted ?? false) note=\(call?.note ?? "-")") }
+        if dialled {
+            at(7) { say("dialled, phone speaker \(self.call?.speaker ?? false)"); self.hangUp() }
+            return at(9) { log("test ended: call gone=\(self.call == nil)") }
+        }
         at(1) { self.answer() }
         at(2) { say("moving"); self.toggleMute(); say("muted early") }
         at(7) { say("arrived"); self.toggleMute() }
